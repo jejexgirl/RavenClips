@@ -1,0 +1,94 @@
+name: Publish update
+
+# Edit UPDATE.txt (first line: the version number, then what is new), push it, and this builds the update and
+# publishes it as a GitHub release. People who have Raven Clips installed are then offered the update.
+
+on:
+  push:
+    branches: [main]
+    paths: [UPDATE.txt]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+      GH_TOKEN: ${{ github.token }}
+      OBS_ZIP: OBS-Studio-32.2.2-Windows-x64.zip
+      OBS_SHA256: 4d6e40e3ab155f56b30de517380566a206d74b63cdf5ad49aa596924768f97e1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Read UPDATE.txt
+        run: |
+          $lines = @(Get-Content UPDATE.txt -Encoding utf8)
+          if ($lines.Count -lt 1) { throw 'UPDATE.txt is empty: first line = version number (like 1.2.6), then what is new' }
+          $version = $lines[0].Trim().TrimStart('v', 'V')
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "UPDATE.txt first line must be a version like 1.2.6 (it says '$($lines[0])')" }
+          $rest = @($lines | Select-Object -Skip 1)
+          $important = [bool]($rest | Where-Object { $_.Trim() -ieq 'important' })
+          $body = (($rest | Where-Object { $_.Trim() -ine 'important' }) -join "`n").Trim()
+          if (-not $body) { $body = 'Improvements and fixes.' }
+          gh release view "v$version" *> $null
+          if ($LASTEXITCODE -eq 0) { throw "v$version is already published. Write a bigger version number on the first line of UPDATE.txt." }
+          $global:LASTEXITCODE = 0
+          $title = ($body -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 1).Trim()
+          $notes = "Raven Clips ${version}: $title`n`n$body`n"
+          if ($important) { $notes += "`n<!-- important -->`n<!-- summary.en: $title -->`n" }
+          Set-Content -Path "docs/release-notes/$version.md" -Value $notes -Encoding utf8
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Tools
+        run: |
+          dotnet tool install -g vpk --version 1.2.161
+          "$env:USERPROFILE\.dotnet\tools" >> $env:GITHUB_PATH
+
+      - name: OBS (libobs), checked
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP $env:OBS_ZIP
+          Invoke-WebRequest "https://github.com/obsproject/obs-studio/releases/download/32.2.2/$env:OBS_ZIP" -OutFile $zip
+          $got = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ($got -ne $env:OBS_SHA256) { throw "OBS zip SHA-256 $got, expected $env:OBS_SHA256" }
+          Expand-Archive $zip (Join-Path $env:RUNNER_TEMP 'obs')
+          $obsDll = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'obs') -Recurse -Filter obs.dll | Where-Object { $_.Directory.Name -eq '64bit' } | Select-Object -First 1
+          "OBS_DIR=$($obsDll.Directory.Parent.Parent.FullName)" >> $env:GITHUB_ENV
+
+      - name: Earlier release (for small delta updates; none is fine)
+        run: |
+          New-Item -ItemType Directory -Force releases | Out-Null
+          vpk download github --repoUrl "https://github.com/${{ github.repository }}" --outputDir releases
+          if ($LASTEXITCODE) { Write-Host 'No earlier release found: a full package only'; $global:LASTEXITCODE = 0 }
+
+      - name: Build the update
+        run: |
+          ./tools/release.ps1 -Version $env:VERSION -Obs $env:OBS_DIR -Phase stage
+          if ($LASTEXITCODE) { exit 1 }
+          ./tools/release.ps1 -Version $env:VERSION -Phase pack
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Publish the release
+        run: |
+          $files = @()
+          $files += Get-ChildItem releases -Filter "Raven-$env:VERSION-*.nupkg" | ForEach-Object FullName
+          foreach ($name in 'releases.win.json', 'assets.win.json', 'RELEASES', 'Raven-win-Setup.exe') {
+            $f = Join-Path releases $name
+            if (Test-Path $f) { $files += $f }
+          }
+          if (-not ($files | Where-Object { $_ -like '*-full.nupkg' })) { throw 'The build made no full package' }
+          gh release create "v$env:VERSION" @files --title "Raven Clips $env:VERSION" --notes-file "docs/release-notes/$env:VERSION.md" --target $env:GITHUB_SHA --latest
+          if ($LASTEXITCODE) { exit 1 }
